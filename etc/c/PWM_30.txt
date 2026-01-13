@@ -1,0 +1,88 @@
+#define F_CPU 9600000UL // если внутренний RC = 9.6 MHz и CKDIV8 отключён
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/sleep.h>
+#include <util/delay.h>
+
+volatile uint16_t wdt_ticks = 0; // 8s ticks
+
+ISR(WDT_vect)
+{
+// прерывание WDT каждые 8 секунд
+wdt_ticks++;
+}
+
+static void wdt_interrupt_8s_enable(void)
+{
+cli();
+MCUSR &= ~(1<<WDRF); // очистить флаг сброса от WDT
+// разрешаем изменение WDTCR
+WDTCR |= (1<<WDCE) | (1<<WDE);
+// задаём режим прерывания и таймаут 8s: WDIE=1, WDP3=1, WDP0=1 (WDP[3:0]=1001 => 8s)
+WDTCR = (1<<WDIE) | (1<<WDP3) | (1<<WDP0);
+sei();
+}
+
+static void wdt_disable(void)
+{
+cli();
+wdt_reset();
+MCUSR &= ~(1<<WDRF);
+WDTCR |= (1<<WDCE) | (1<<WDE);
+WDTCR = 0x00; // отключить WDT
+sei();
+}
+
+int main(void)
+{
+// Настройка выхода: PB1 = OC0B
+DDRB |= (1<<PB1);
+
+// Timer0: Phase‑Correct PWM, TOP = OCR0A (WGM02:0 = 101)
+// Non‑inverting on OC0B (COM0B1:0 = 10)
+// prescaler = 1
+OCR0A = 217; // TOP => ~22 kHz при F_CPU = 9.6 MHz (f = F_CPU/(2*N*(1+OCR0A)))
+OCR0B = OCR0A; // 100% (на старте)
+TCCR0A = (1<<WGM00) | (0<<WGM01) | (1<<COM0B1); // WGM00=1, WGM01=0, COM0B1=1 (non-inverting)
+TCCR0B = (1<<WGM02) | (1<<CS00); // WGM02=1, prescaler = 1
+
+// Установим режим сна Idle (таймеры продолжают работать)
+set_sleep_mode(SLEEP_MODE_IDLE);
+sleep_enable();
+
+// Настроим WDT для прерываний 8s для подсчёта 30 минут
+wdt_interrupt_8s_enable();
+
+sei();
+
+// Подсчёт: 30 минут = 1800 секунд = 225 интервалов по 8 секунд
+const uint16_t ticks_needed = 225;
+
+// Начальное состояние: PWM 100% (OCR0B = OCR0A)
+OCR0B = OCR0A;
+
+// Считаем с погружением в Idle между прерываниями WDT
+while (wdt_ticks < ticks_needed)
+{
+sleep_cpu(); // Idle: таймер и PWM продолжают работать, CPU спит
+// по прерыванию WDT we вернёмся сюда
+}
+
+// По завершении 30 минут: уменьшаем PWM до ~1%
+// (1% от (OCR0A+1) -> округляем)
+uint8_t one_percent = (uint8_t)((OCR0A + 1) / 100);
+if (one_percent < 1) one_percent = 1;
+OCR0B = one_percent;
+
+// WDT более не нужен — отключим его чтобы сэкономить ток
+wdt_disable();
+
+// Остаёмся в Idle (таймер и PWM продолжают работать) пока питание включено.
+// Это позволяет аппаратному PWM продолжать выдавать ~1% и при этом CPU спит.
+while (1)
+{
+sleep_cpu(); // Idle
+}
+
+return 0;
+}
